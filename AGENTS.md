@@ -1,0 +1,42 @@
+# AGENTS.md
+
+## Layout and entrypoints
+
+- Modular monolith: one `uv` package (`personal-assistant`) with import package `personal_assistant` under `src/`, one PostgreSQL database, and in-process calls between modules. Do not add a broker, internal HTTP APIs, or extra services.
+- Domain modules live under `src/personal_assistant/modules/`:
+  - `conversations`: `conversation_messages` model + service
+  - `reminders`: reminder model, schemas, service, dispatcher (notifier callback injected)
+  - `assistant`: OpenAI orchestrator, prompt, strict tool definitions/dispatch
+  - `discord_bot`: Discord adapter, slash commands, allowlist, DM sender
+- Shared infrastructure only in `db/` (`Base`, engine, `SessionFactory`); domain models live in their owning module.
+- Entrypoints: `boi-bot` -> `personal_assistant.modules.discord_bot.bot:run`; health API -> `uv run uvicorn personal_assistant.api:app --reload`.
+- No CI or `uv.lock`. `.env.example` exists; copy it to `.env` and fill values.
+
+## Module rules
+
+- Module dependency direction: `discord_bot` -> `assistant` / `reminders`; `assistant` -> `conversations` / `reminders`; `conversations` and `reminders` import no other domain module.
+- Cross-module imports must use public exports from the module package (or its `service`/`schemas` submodule), never another module's `models` or internals.
+- `reminders` must stay independent of Discord/OpenAI; `discord_bot/notifications.py` implements the notifier passed to the dispatcher.
+- `tests/test_module_boundaries.py` enforces these import rules.
+
+## Commands
+
+- Install dev deps: `uv sync --all-groups`
+- Database for bot/API/migrations: `docker compose up -d db`, then `uv run alembic upgrade head`
+- Tests: `uv run pytest` (auto asyncio mode; tests are pure schema/boundary checks and need no `.env`, DB, Discord, or OpenAI credentials); single test: `uv run pytest tests/test_agent_schemas.py::<test_name>`
+- Lint/format: `uv run ruff check .` and `uv run ruff format --check .` (line length 100, py312)
+- Full Docker stack (db -> migrate -> bot + api): `docker compose up --build -d`
+
+## Configuration and DB gotchas
+
+- `config.py` creates a module-level `settings` from `.env`; `db/session.py` creates the engine at import time. Env changes require restarting the process, not just reloading.
+- `DISCORD_ALLOWED_USER_IDS` is a comma-separated list of numeric Discord user IDs and is validated at settings load.
+- Alembic ignores `alembic.ini`'s URL: `migrations/env.py` overwrites it with `settings.database_url` and must import each module's `models` to register metadata. Single migration history in `migrations/versions/`.
+
+## Behavioral constraints
+
+- Access is single-owner and allowlisted; check `is_authorized` on slash commands and always derive `discord_user_id` from the Discord interaction, never from LLM tool arguments. Service queries are scoped by `discord_user_id`.
+- Reminder `scheduled_at` must be timezone-aware with an explicit UTC offset; services store it in UTC and use `ASSISTANT_TIMEZONE` for interpretation/display.
+- OpenAI tool schemas in `modules/assistant/tools.py` must stay `strict: True` with `additionalProperties: False`, and Pydantic arg models in `modules/reminders/schemas.py` use `extra="forbid"`; tests assert these invariants.
+- The reminder dispatcher runs inside the bot process, so run only one bot instance (delivery is at-least-once with retry/backoff and stale-claim recovery).
+- Product scope/limitations (no semantic memory, email, calendar, MCP) are documented in `README.md`; keep changes within the current MVP unless asked.

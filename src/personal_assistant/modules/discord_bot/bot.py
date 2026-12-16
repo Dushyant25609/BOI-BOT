@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from functools import partial
+from zoneinfo import ZoneInfo
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from personal_assistant.config import settings
+from personal_assistant.db.session import SessionFactory
+from personal_assistant.modules.assistant import assistant
+from personal_assistant.modules.reminders import reminder_service, run_reminder_dispatcher
+
+from .notifications import send_reminder_dm
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+class PersonalAssistantBot(commands.Bot):
+    def __init__(self) -> None:
+        intents = discord.Intents.none()
+        intents.guilds = True
+        super().__init__(command_prefix="!", intents=intents)
+        self._reminder_task: asyncio.Task | None = None
+
+    async def setup_hook(self) -> None:
+        if settings.discord_guild_id:
+            guild = discord.Object(id=int(settings.discord_guild_id))
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            logger.info("Synced slash commands to development guild %s", settings.discord_guild_id)
+        else:
+            await self.tree.sync()
+            logger.info("Synced global slash commands")
+
+        self._reminder_task = asyncio.create_task(
+            run_reminder_dispatcher(
+                partial(send_reminder_dm, self),
+                wait_until_ready=self.wait_until_ready,
+                is_closed=self.is_closed,
+            ),
+            name="reminder-dispatcher",
+        )
+
+    async def close(self) -> None:
+        if self._reminder_task:
+            self._reminder_task.cancel()
+            try:
+                await self._reminder_task
+            except asyncio.CancelledError:
+                pass
+        await assistant.close()
+        await super().close()
+
+
+bot = PersonalAssistantBot()
+
+
+def is_authorized(user_id: int) -> bool:
+    return user_id in settings.allowed_discord_user_ids
+
+
+@bot.tree.command(name="ask", description="Talk to your personal AI assistant.")
+@app_commands.describe(message="Ask a question or give the assistant an instruction.")
+async def ask(interaction: discord.Interaction, message: str) -> None:
+    if not is_authorized(interaction.user.id):
+        await interaction.response.send_message(
+            "You are not authorized to use this assistant.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    conversation_id = f"discord:{interaction.channel_id or 'dm'}:{interaction.user.id}"
+
+    try:
+        answer = await assistant.answer(
+            discord_user_id=str(interaction.user.id),
+            conversation_id=conversation_id,
+            user_message=message,
+        )
+        await interaction.followup.send(answer[:1900], ephemeral=True)
+    except Exception:
+        logger.exception("Assistant request failed for Discord user %s", interaction.user.id)
+        await interaction.followup.send(
+            "I hit an error while processing that request. Please try again.",
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(name="reminders", description="List your pending reminders.")
+async def reminders(interaction: discord.Interaction) -> None:
+    if not is_authorized(interaction.user.id):
+        await interaction.response.send_message(
+            "You are not authorized to use this assistant.", ephemeral=True
+        )
+        return
+
+    async with SessionFactory() as session:
+        items = await reminder_service.list_pending(
+            session,
+            discord_user_id=str(interaction.user.id),
+        )
+
+    if not items:
+        await interaction.response.send_message("You have no pending reminders.", ephemeral=True)
+        return
+
+    timezone = ZoneInfo(settings.assistant_timezone)
+    lines = ["**Your pending reminders**"]
+    for item in items[:15]:
+        local_time = item.scheduled_at.astimezone(timezone)
+        lines.append(f"• `{item.id}` — {item.title} — {local_time.strftime('%d %b %Y, %I:%M %p')}")
+    await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+
+@bot.tree.command(name="cancel_reminder", description="Cancel one of your pending reminders.")
+@app_commands.describe(reminder_id="The reminder UUID shown by /reminders.")
+async def cancel_reminder(interaction: discord.Interaction, reminder_id: str) -> None:
+    if not is_authorized(interaction.user.id):
+        await interaction.response.send_message(
+            "You are not authorized to use this assistant.", ephemeral=True
+        )
+        return
+
+    try:
+        parsed_id = uuid.UUID(reminder_id)
+    except ValueError:
+        await interaction.response.send_message(
+            "That reminder ID is not a valid UUID.", ephemeral=True
+        )
+        return
+
+    async with SessionFactory() as session:
+        cancelled = await reminder_service.cancel(
+            session,
+            discord_user_id=str(interaction.user.id),
+            reminder_id=parsed_id,
+        )
+
+    message = "Reminder cancelled." if cancelled else "No matching pending reminder was found."
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.event
+async def on_ready() -> None:
+    logger.info("Logged in as %s (ID: %s)", bot.user, bot.user.id if bot.user else "unknown")
+
+
+def run() -> None:
+    if not settings.discord_bot_token.get_secret_value():
+        raise RuntimeError("Set DISCORD_BOT_TOKEN in your .env file.")
+    if not settings.allowed_discord_user_ids:
+        raise RuntimeError("Set DISCORD_ALLOWED_USER_IDS in your .env file.")
+    if not settings.openai_api_key.get_secret_value():
+        raise RuntimeError("Set OPENAI_API_KEY in your .env file.")
+    bot.run(settings.discord_bot_token.get_secret_value(), log_handler=None)
+
+
+if __name__ == "__main__":
+    run()
