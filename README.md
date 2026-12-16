@@ -1,0 +1,187 @@
+# Personal AI Assistant — MVP 0.1
+
+A private Discord-based personal assistant with natural-language conversation, persistent chat history, and PostgreSQL-backed reminders.
+
+## MVP features
+
+- `/ask`: chat with the assistant; it can create, list, and cancel reminders through OpenAI function calling.
+- `/reminders`: list pending reminders.
+- `/cancel_reminder`: cancel a reminder by UUID.
+- Reminder delivery through Discord DMs.
+- Conversation history stored in PostgreSQL.
+- Reminder rows survive restarts; a background dispatcher retries transient delivery failures.
+- `/health` endpoint for database/API health checks.
+
+This release does **not** implement permanent semantic memory, email, calendar, MCP, or multi-user onboarding. The code is organized so those can be added later.
+
+## Architecture
+
+The app is a modular monolith: one Python package, one PostgreSQL database, and in-process Python calls between modules.
+
+```text
+Discord slash commands
+        |
+        v
+Discord adapter (`modules/discord_bot/bot.py`)
+        |
+        v
+Assistant orchestrator (`modules/assistant/orchestrator.py`)
+        |                         \
+        |                          OpenAI Responses API
+        v
+Native tool dispatcher (`modules/assistant/tools.py`)
+        |
+        +--> Reminder service (`modules/reminders/`) --> PostgreSQL
+        |
+        +--> Conversation service (`modules/conversations/`) --> PostgreSQL
+
+Reminder dispatcher (`modules/reminders/dispatcher.py`) --> Discord DM via adapter notifier
+FastAPI `/health` --> PostgreSQL
+```
+
+Module boundaries:
+
+- `modules/conversations`: owns conversation history models and service.
+- `modules/reminders`: owns reminder models, schemas, service, and dispatcher logic. The dispatcher receives a notifier callback instead of importing Discord.
+- `modules/assistant`: owns the OpenAI orchestration loop, prompt, and tool definitions/dispatch. It calls conversations/reminders through their public exports.
+- `modules/discord_bot`: Discord adapter, slash commands, allowlist, and DM notification implementation.
+- `db/`: shared engine/session and declarative base only.
+
+```text
+src/personal_assistant/
+  api.py / config.py
+  db/                 # shared SQLAlchemy base, engine, SessionFactory
+  modules/
+    assistant/        # orchestrator.py, prompt.py, tools.py
+    conversations/    # models.py, service.py
+    reminders/        # models.py, schemas.py, service.py, dispatcher.py
+    discord_bot/      # bot.py, notifications.py
+migrations/versions/
+tests/
+```
+
+Module dependency rules are enforced by `tests/test_module_boundaries.py`.
+
+The reminder service is ordinary Python application logic. The LLM can request it through strictly defined function tools; user identity is always supplied by the Discord interaction handler, never by the model.
+
+## Requirements
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/)
+- PostgreSQL 16+
+- A Discord application/bot
+- An OpenAI API key and an API model available to your account
+
+## 1. Configure Discord
+
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. Add a bot and copy its token.
+3. Under OAuth2 URL Generator, select `bot` and `applications.commands` scopes.
+4. Invite the bot to your private test server. Give it only the permissions it needs to use application commands and send messages/DMs.
+5. Enable Developer Mode in Discord, right-click your user profile and copy your User ID.
+6. Put that ID in `DISCORD_ALLOWED_USER_IDS`. The allowlist is enforced by the bot.
+
+The bot uses slash commands and does not require the privileged Message Content Intent.
+
+## 2. Configure environment
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```dotenv
+DISCORD_BOT_TOKEN=your-discord-bot-token
+DISCORD_ALLOWED_USER_IDS=your-discord-user-id
+DISCORD_GUILD_ID=your-test-server-id
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_MODEL=gpt-6.3-astra
+DATABASE_URL=postgresql+asyncpg://assistant:change-me@localhost:5432/assistant
+ASSISTANT_TIMEZONE=Asia/Kolkata
+LOG_LEVEL=INFO
+```
+
+`OPENAI_MODEL` must be a model your API account can access. Change it if needed. Keep `.env` private and never commit it.
+
+`DISCORD_GUILD_ID` is optional but recommended during development because guild slash commands update more quickly. Remove it later to sync global commands.
+
+## 3. Start PostgreSQL locally
+
+```bash
+docker compose up -d db
+```
+
+If you use a local PostgreSQL installation instead, create a database and user matching `DATABASE_URL`.
+
+## 4. Install dependencies and migrate
+
+```bash
+uv sync --all-groups
+uv run alembic upgrade head
+```
+
+## 5. Start the assistant
+
+Terminal 1 — Discord bot and in-process reminder dispatcher:
+
+```bash
+uv run boi-bot
+```
+
+Terminal 2 — API health endpoint:
+
+```bash
+uv run uvicorn personal_assistant.api:app --reload
+```
+
+Open `http://127.0.0.1:8000/health`. It should return `{"status":"ok"}` when PostgreSQL is available.
+
+## 6. Try it in Discord
+
+- `/ask message: Hello! Introduce yourself.`
+- `/ask message: Remind me tomorrow at 10 AM to submit my timesheet.`
+- `/ask message: What reminders do I have?`
+- `/reminders`
+- `/cancel_reminder reminder_id: <UUID shown by /reminders>`
+
+The assistant interprets reminder times in `ASSISTANT_TIMEZONE`. It should ask for clarification when a date or time is ambiguous. Reminder notifications are sent to the user's Discord DM, so enable DMs from the bot/server.
+
+## Docker deployment
+
+After configuring `.env`, run:
+
+```bash
+docker compose up --build -d
+```
+
+The Compose file starts PostgreSQL, runs Alembic migrations, then starts the bot and API. Inside Docker Compose, the database URL is overridden to use the `db` service hostname. The bot and API share the same database.
+
+## Tests and quality checks
+
+```bash
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+```
+
+The test suite consists of schema and module-boundary checks and does not require PostgreSQL, Discord, OpenAI credentials, or a `.env` file.
+
+## Important MVP limitations
+
+- This is a single-owner bot protected by a Discord user-ID allowlist, not a public multi-tenant service.
+- The reminder dispatcher runs in the bot process. Run only one bot instance until you move the worker into a separately managed process.
+- Delivery uses retries and is effectively at-least-once: a rare crash after Discord accepts a DM but before the database records success could result in a duplicate DM.
+- Conversation history is retained in PostgreSQL, but semantic/long-term memory and conversation summarization are not implemented yet.
+- `/ask` responses are ephemeral. Reminder notifications are sent as Discord DMs.
+- The LLM can request reminder actions, but all database operations are validated by application services and scoped to the authenticated Discord user.
+
+## Next releases
+
+1. Add tool execution audit records and richer reminder recurrence.
+2. Add explicit `remember`, `recall`, and `forget` operations.
+3. Add pgvector-based semantic memory.
+4. Add MCP client/server support at the integration boundary.
+5. Add Gmail and Calendar behind approval workflows.
+6. Add entity relationships and graph retrieval when there is enough memory data to justify it.
+# BOI-BOT
