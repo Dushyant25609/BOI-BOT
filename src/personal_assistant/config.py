@@ -24,6 +24,18 @@ class Settings(BaseSettings):
     assistant_timezone: str = "Asia/Kolkata"
     log_level: str = "INFO"
 
+    gmail_enabled: bool = False
+    gmail_mcp_url: str = "https://gmailmcp.googleapis.com/mcp/v1"
+    gmail_oauth_client_id: str = ""
+    gmail_oauth_client_secret: SecretStr = SecretStr("")
+    gmail_oauth_redirect_uri: str = "http://localhost:8765/oauth/callback"
+    gmail_oauth_scopes: str = (
+        "https://www.googleapis.com/auth/gmail.readonly "
+        "https://www.googleapis.com/auth/gmail.compose"
+    )
+    gmail_approval_timeout_seconds: int = 600
+    gmail_oauth_timeout_seconds: int = 600
+
     @field_validator("discord_allowed_user_ids")
     @classmethod
     def validate_allowed_users(cls, value: str) -> str:

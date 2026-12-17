@@ -4,13 +4,14 @@ import ast
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "personal_assistant" / "modules"
-DOMAIN_MODULES = {"assistant", "conversations", "reminders", "tasks", "discord_bot"}
+DOMAIN_MODULES = {"assistant", "conversations", "gmail", "reminders", "tasks", "discord_bot"}
 ALLOWED_DEPENDENCIES = {
     "conversations": set(),
+    "gmail": set(),
     "reminders": set(),
     "tasks": {"reminders"},
-    "assistant": {"conversations", "reminders", "tasks"},
-    "discord_bot": {"assistant", "reminders", "tasks"},
+    "assistant": {"conversations", "gmail", "reminders", "tasks"},
+    "discord_bot": {"assistant", "gmail", "reminders", "tasks"},
 }
 PUBLIC_SUBMODULES = {"", "service", "schemas"}
 

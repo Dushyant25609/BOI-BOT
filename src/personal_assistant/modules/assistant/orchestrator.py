@@ -8,9 +8,10 @@ from openai import AsyncOpenAI
 from personal_assistant.config import settings
 from personal_assistant.db.session import SessionFactory
 from personal_assistant.modules.conversations import conversation_service
+from personal_assistant.modules.gmail import ConfirmationHandler
 
 from .prompt import build_system_instructions
-from .tools import FUNCTION_TOOLS, execute_tool
+from .tools import GmailAuthPromptHandler, build_function_tools, execute_tool
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,8 @@ class Assistant:
         discord_user_id: str,
         conversation_id: str,
         user_message: str,
+        confirm: ConfirmationHandler | None = None,
+        on_gmail_auth_required: GmailAuthPromptHandler | None = None,
     ) -> str:
         async with SessionFactory() as session:
             await conversation_service.add_message(
@@ -68,13 +71,14 @@ class Assistant:
 
         instructions = build_system_instructions()
         input_items: list[dict] = history
+        tools = build_function_tools()
 
         for _round in range(4):
             response = await self.client.responses.create(
                 model=settings.openai_model,
                 instructions=instructions,
                 input=input_items,
-                tools=FUNCTION_TOOLS,
+                tools=tools,
                 store=False,
             )
 
@@ -98,6 +102,8 @@ class Assistant:
                     name=call.name,
                     arguments=call.arguments,
                     discord_user_id=discord_user_id,
+                    confirm=confirm,
+                    on_gmail_auth_required=on_gmail_auth_required,
                 )
                 input_items.append(
                     {

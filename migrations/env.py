@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from personal_assistant.config import settings
 from personal_assistant.db.base import Base
 from personal_assistant.modules.conversations import models as conversation_models  # noqa: F401
+from personal_assistant.modules.gmail import models as gmail_models  # noqa: F401
 from personal_assistant.modules.reminders import models as reminder_models  # noqa: F401
 from personal_assistant.modules.tasks import models as task_models  # noqa: F401
 

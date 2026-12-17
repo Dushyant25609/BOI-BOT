@@ -9,6 +9,7 @@ dependencies = [
     "asyncpg>=0.30.0",
     "discord.py>=2.5.0",
     "fastapi>=0.115.0",
+    "httpx>=0.27.0",
     "openai>=2.0.0",
     "pydantic-settings>=2.7.0",
     "sqlalchemy[asyncio]>=2.0.0",
@@ -24,6 +25,7 @@ dev = [
 
 [project.scripts]
 boi-bot = "personal_assistant.modules.discord_bot.bot:run"
+gmail-auth = "personal_assistant.modules.gmail.oauth:run_auth_cli"
 
 [build-system]
 requires = ["hatchling"]

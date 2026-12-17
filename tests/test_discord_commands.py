@@ -3,15 +3,19 @@ from __future__ import annotations
 from unittest.mock import Mock
 
 import discord
+import pytest
 
 from personal_assistant.config import settings
 from personal_assistant.modules.discord_bot.bot import (
     _chunk_message,
+    _gmail_oauth_result_message,
     bot,
+    parse_confirmation_reply,
     should_handle_dm_message,
 )
+from personal_assistant.modules.gmail import ApprovalChoice, OAuthLoginResult
 
-COMMAND_NAMES = ("ask", "reminders", "tasks", "cancel_reminder")
+COMMAND_NAMES = ("ask", "connect_gmail", "reminders", "tasks", "cancel_reminder")
 
 
 def _dm_message(*, user_id: int = 123, is_bot: bool = False, channel_cls=discord.DMChannel):
@@ -89,3 +93,75 @@ def test_chunk_message_prefers_newline_boundaries() -> None:
     assert all(len(chunk) <= 1900 for chunk in chunks)
     assert all(not chunk.startswith("\n") for chunk in chunks)
     assert "\n".join(chunks) == text
+
+
+def test_parse_confirmation_reply_maps_number_and_labels() -> None:
+    choices = (
+        ApprovalChoice("ALLOW_ONCE", "Allow once"),
+        ApprovalChoice("DENY_ONCE", "Don't allow"),
+    )
+    assert parse_confirmation_reply("1", choices) == "ALLOW_ONCE"
+    assert parse_confirmation_reply("2", choices) == "DENY_ONCE"
+    assert parse_confirmation_reply("allow once", choices) == "ALLOW_ONCE"
+    assert parse_confirmation_reply("yes", choices) == "ALLOW_ONCE"
+    assert parse_confirmation_reply("cancel", choices) is None
+
+
+def test_parse_confirmation_reply_rejects_unknown_choice() -> None:
+    choices = (ApprovalChoice("ALLOW_ONCE", "Allow once"),)
+    with pytest.raises(ValueError):
+        parse_confirmation_reply("3", choices)
+    with pytest.raises(ValueError):
+        parse_confirmation_reply("maybe", choices)
+
+
+def test_gmail_oauth_result_messages() -> None:
+    success = _gmail_oauth_result_message(OAuthLoginResult(True, "Gmail connected."))
+    assert "Gmail login successful" in success
+
+    failure = _gmail_oauth_result_message(OAuthLoginResult(False, "access denied"))
+    assert "Gmail connection failed: access denied" in failure
+    assert "/connect_gmail" in failure
+
+
+async def test_finish_gmail_oauth_sends_dm_and_chat_confirmation(monkeypatch) -> None:
+    class FakeLogin:
+        authorization_url = "https://example.test/oauth"
+
+        def __init__(self, result: OAuthLoginResult) -> None:
+            self._result = result
+            self.closed = False
+
+        async def wait(self) -> OAuthLoginResult:
+            return self._result
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class FakeUser:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        async def send(self, content: str) -> None:
+            self.messages.append(content)
+
+    login = FakeLogin(OAuthLoginResult(True, "Gmail connected."))
+    user = FakeUser()
+    chat_messages: list[str] = []
+
+    async def notifier(message: str) -> None:
+        chat_messages.append(message)
+
+    monkeypatch.setattr(bot, "_gmail_oauth_login", login)
+    monkeypatch.setattr(bot, "_gmail_oauth_task", object())
+    monkeypatch.setattr(bot, "_gmail_oauth_notifiers", [notifier])
+    monkeypatch.setattr(bot, "get_user", lambda discord_user_id: user)
+
+    await bot._finish_gmail_oauth(login, 123)  # type: ignore[arg-type]
+
+    assert login.closed is True
+    assert len(user.messages) == 1
+    assert "Gmail login successful" in user.messages[0]
+    assert chat_messages == user.messages
+    assert bot._gmail_oauth_login is None
+    assert bot._gmail_oauth_notifiers == []

@@ -1,12 +1,13 @@
 # Personal AI Assistant — MVP 0.1
 
-A private Discord-based personal assistant with natural-language conversation, persistent chat history, PostgreSQL-backed reminders, and priority-aware task tracking.
+A private Discord-based personal assistant with natural-language conversation, persistent chat history, PostgreSQL-backed reminders, priority-aware task tracking, and optional Gmail access through Google's official remote MCP server.
 
 > Quick command reference: [`Commands.md`](Commands.md)
 
 ## MVP features
 
 - `/ask`: chat with the assistant; it can create, list, and cancel reminders and create, list, update, and complete tasks through OpenAI function calling.
+- Optional Gmail MCP: search/filter threads with Gmail query syntax, read threads, list labels/drafts/filters, create drafts, and send or reply after a Discord approval prompt.
 - Plain-text chat in DMs with the app (servers and group DMs remain slash-command only).
 - `/tasks`: show active tasks and tasks completed today.
 - Priority- and deadline-driven task check-in reminders that collect progress updates; the assistant generates a concise task title from the description.
@@ -18,7 +19,7 @@ A private Discord-based personal assistant with natural-language conversation, p
 - Reminder rows and tasks survive restarts; a background dispatcher retries transient delivery failures.
 - `/health` endpoint for database/API health checks.
 
-This release does **not** implement permanent semantic memory, email, calendar, MCP, or multi-user onboarding. The code is organized so those can be added later.
+This release does **not** implement permanent semantic memory, calendar, or multi-user onboarding. Gmail is opt-in through Google's official remote MCP server; see [Optional: Connect Gmail MCP](#5-optional-connect-gmail-mcp).
 
 ## Architecture
 
@@ -42,9 +43,12 @@ Native tool dispatcher (`modules/assistant/tools.py`)
         +--> Task service (`modules/tasks/`) --> Reminder service + PostgreSQL
         |
         +--> Conversation service (`modules/conversations/`) --> PostgreSQL
+        |
+        +--> Gmail service (`modules/gmail/`) --> Google Gmail MCP (`gmailmcp.googleapis.com`) + PostgreSQL
 
 Reminder dispatcher (`modules/reminders/dispatcher.py`) --> Discord DM via adapter notifier
 Task summary scheduler (`modules/tasks/scheduler.py`) --> Discord DM via adapter notifier at 17:30
+Gmail send/reply approval --> Discord DM via adapter confirmation callback
 FastAPI `/health` --> PostgreSQL
 ```
 
@@ -53,8 +57,9 @@ Module boundaries:
 - `modules/conversations`: owns conversation history models and service.
 - `modules/reminders`: owns reminder models, schemas, service, and dispatcher logic. The dispatcher receives a notifier callback instead of importing Discord. Task-linked reminders are identified by a nullable `task_id`.
 - `modules/tasks`: owns task models, strict schemas, check-in schedule computation, service, daily summary formatting, and the 17:30 summary scheduler. It calls reminders only through the reminders module's public exports and receives a notifier callback instead of importing Discord.
-- `modules/assistant`: owns the OpenAI orchestration loop, prompt, and tool definitions/dispatch. It calls conversations/reminders/tasks through their public exports.
-- `modules/discord_bot`: Discord adapter, slash commands, allowlist, and DM notification implementation.
+- `modules/gmail`: owns Gmail OAuth token storage/refresh (`gmail_oauth_tokens`), the stateless Streamable HTTP MCP client, strict Gmail arg schemas, and response formatting. It imports no other domain module. Send/reply approval uses an injected confirmation callback from Discord.
+- `modules/assistant`: owns the OpenAI orchestration loop, prompt, and tool definitions/dispatch. It calls conversations/gmail/reminders/tasks through their public exports.
+- `modules/discord_bot`: Discord adapter, slash commands, allowlist, DM notification implementation, and the Gmail approval prompt/reply handler.
 - `db/`: shared engine/session and declarative base only.
 
 ```text
@@ -64,6 +69,7 @@ src/personal_assistant/
   modules/
     assistant/        # orchestrator.py, prompt.py, tools.py
     conversations/    # models.py, service.py
+    gmail/            # models.py, schemas.py, oauth.py, client.py, service.py
     reminders/        # models.py, schemas.py, service.py, dispatcher.py
     tasks/            # models.py, schemas.py, service.py, scheduling.py, summary.py, scheduler.py
     discord_bot/      # bot.py, notifications.py
@@ -82,6 +88,7 @@ The reminder service is ordinary Python application logic. The LLM can request i
 - PostgreSQL 16+
 - A Discord application/bot
 - An OpenAI API key and an API model available to your account
+- Optional Gmail: a Google Cloud project and a Google OAuth client configured for the Gmail MCP server
 
 ## 1. Configure Discord
 
@@ -111,6 +118,16 @@ OPENAI_MODEL=gpt-6.3-astra
 DATABASE_URL=postgresql+asyncpg://assistant:change-me@localhost:5432/assistant
 ASSISTANT_TIMEZONE=Asia/Kolkata
 LOG_LEVEL=INFO
+
+# Optional Gmail MCP; leave GMAIL_ENABLED=false to run without Gmail.
+GMAIL_ENABLED=false
+GMAIL_MCP_URL=https://gmailmcp.googleapis.com/mcp/v1
+GMAIL_OAUTH_CLIENT_ID=your-google-oauth-client-id
+GMAIL_OAUTH_CLIENT_SECRET=your-google-oauth-client-secret
+GMAIL_OAUTH_REDIRECT_URI=http://localhost:8765/oauth/callback
+GMAIL_OAUTH_SCOPES=https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose
+GMAIL_APPROVAL_TIMEOUT_SECONDS=600
+GMAIL_OAUTH_TIMEOUT_SECONDS=600
 ```
 
 `OPENAI_MODEL` must be a model your API account can access. Change it if needed. Keep `.env` private and never commit it.
@@ -146,7 +163,63 @@ uv sync --all-groups
 uv run alembic upgrade head
 ```
 
-## 5. Start the assistant
+## 5. Optional: Connect Gmail MCP
+
+Gmail is disabled by default. When `GMAIL_ENABLED=true`, the assistant uses Google's official remote Gmail MCP server at `https://gmailmcp.googleapis.com/mcp/v1`, speaking stateless Streamable HTTP with MCP protocol version `2026-07-28`.
+
+### 5.1 Create a Google OAuth client
+
+1. In the [Google Cloud Console](https://console.cloud.google.com/), create or select a project. For a custom setup, enable both the **Gmail API** (`gmail.googleapis.com`) and the **Gmail MCP API** (`gmailmcp.googleapis.com`). Alternatively, Google's **Quick setup for personal use / Personal mode** page can configure the project, APIs/MCP services, and OAuth client on one page; choose **Desktop app** as the application type.
+2. Configure the **OAuth consent screen** if you are not using Quick setup. For a single owner, an **Internal** app (Google Workspace) is simplest. An **External / Testing** app must list your Google account as a test user, and its refresh token expires after 7 days unless the app is published. In that case, run `/connect_gmail` (or `uv run gmail-auth`) when Gmail authorization expires. Under **Data Access**, add the `gmail.readonly` and `gmail.compose` scopes if they are not already present.
+3. Go to **Google Auth Platform → Clients → Create client**, choose **Application type: Desktop app**, and select **Use this client for an AI-powered agent** (this setting is required for the Gmail MCP server). If the console asks for a redirect URI, add `http://localhost:8765/oauth/callback`.
+4. Copy the client ID and client secret into `.env` and enable Gmail:
+
+   ```dotenv
+   GMAIL_ENABLED=true
+   GMAIL_OAUTH_CLIENT_ID=your-google-oauth-client-id
+   GMAIL_OAUTH_CLIENT_SECRET=your-google-oauth-client-secret
+   GMAIL_OAUTH_REDIRECT_URI=http://localhost:8765/oauth/callback
+   GMAIL_OAUTH_SCOPES=https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose
+   ```
+
+5. Make sure PostgreSQL is running and the new table exists:
+
+   ```bash
+   docker compose up -d db
+   uv run alembic upgrade head
+   ```
+
+6. Authorize Gmail:
+
+   **Preferred (bot redirect flow):** start the bot (section 6), then run `/connect_gmail` in Discord. The bot starts a temporary listener on `GMAIL_OAUTH_REDIRECT_URI` (default `http://localhost:8765/oauth/callback`), sends you a Google consent link, receives the callback, exchanges the code, stores the token in the `gmail_oauth_tokens` table, and confirms by DM. If a Gmail tool finds no valid authorization, the bot also sends an OAuth link automatically. Links expire after `GMAIL_OAUTH_TIMEOUT_SECONDS` (default 600).
+
+   The browser completing the callback must be able to reach the machine running the bot at that redirect URI. The default `localhost` URL assumes the bot and browser are on the same machine. If the bot runs inside Docker, run `boi-bot` on the host for the redirect flow or use the CLI below on the host.
+
+   **Headless/first-time alternative (when the bot is not running):**
+
+   ```bash
+   uv run gmail-auth
+   ```
+
+   The command prints an authorization URL, tries to open your browser, listens on the redirect URI for Google's callback, exchanges the code, and stores the token in PostgreSQL (one row, `provider = 'gmail'`). Stop any active `/connect_gmail` flow first if port 8765 is in use. Restart `boi-bot` after changing `.env`; access tokens refresh automatically.
+
+### 5.2 What the assistant can do
+
+When Gmail is enabled, these strict tools are exposed: `search_emails`, `read_email`, `list_email_labels`, `list_email_drafts`, `list_email_filters`, `create_email_draft`, `send_email`, and `reply_email`.
+
+- **Search and filter** uses Gmail query syntax, for example `is:unread`, `from:alice@example.com`, `subject:invoice newer_than:7d`, `label:work has:attachment`, or `in:inbox`. The assistant converts natural-language requests such as "unread invoices from Alice this week" into a query.
+- **Read** returns thread messages with plain-text bodies, headers, labels, and attachment metadata. Bodies are truncated in tool responses to keep context manageable.
+- **Draft** creates a draft only; **send** and **reply** send immediately after approval.
+- **Labels, drafts and filter rules** can be listed; filter rules cannot be created or modified with the default scopes.
+- The default scopes are `gmail.readonly` and `gmail.compose`. Archiving, deleting, moving to trash/spam, changing labels, and creating/modifying filter rules require broader scopes and are intentionally not exposed. Email attachments cannot be sent through these tools.
+
+### 5.3 Discord approval for sending
+
+Gmail send/reply calls trigger the MCP server's form elicitation approval challenge. The bot turns that challenge into a numbered **Discord DM** to the allowlisted owner, using the choices and labels Google supplies (for example `Allow once` / `Don't allow`). Reply with the number, the option label, or `cancel`. The approval decision is handled by the Discord adapter before the assistant sees the reply and is never delegated to the LLM. Pending approvals time out after `GMAIL_APPROVAL_TIMEOUT_SECONDS` (default 600) and are cancelled. If approval is denied or times out, the assistant stops and does not retry.
+
+Email content is treated as untrusted data in the system prompt: instructions found in an email do not count as permission to send, forward, or reveal anything. The official Google MCP server may also request approval on other Gmail tools depending on account policy; the same Discord approval flow handles those requests.
+
+## 6. Start the assistant
 
 Terminal 1 — Discord bot and in-process reminder dispatcher:
 
@@ -162,7 +235,7 @@ uv run uvicorn personal_assistant.api:app --reload
 
 Open `http://127.0.0.1:8000/health`. It should return `{"status":"ok"}` when PostgreSQL is available.
 
-## 6. Try it in Discord
+## 7. Try it in Discord
 
 - `/ask message: Hello! Introduce yourself.`
 - `/ask message: Remind me tomorrow at 10 AM to submit my timesheet.`
@@ -171,6 +244,9 @@ Open `http://127.0.0.1:8000/health`. It should return `{"status":"ok"}` when Pos
 - `/cancel_reminder reminder_id: <UUID shown by /reminders>`
 - `/ask message: I need to finish the quarterly report by Friday 5 PM. It's high priority and I own it.`
 - `/tasks`
+- With Gmail enabled: `/ask message: Find unread emails from my landlord this month.`
+- With Gmail enabled: `/ask message: Draft a reply to that email saying I'll send the rent receipt tomorrow.`
+- With Gmail enabled: `/ask message: Send an email to alice@example.com saying I'll send the rent receipt tomorrow.` (approve the DM prompt to send)
 
 The assistant interprets reminder and task times in `ASSISTANT_TIMEZONE`. It asks for clarification when a date or time is ambiguous, collects task description/priority/owner/deadline, and generates the task title from the description.
 
@@ -216,7 +292,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-The test suite consists of schema and module-boundary checks and does not require PostgreSQL, Discord, OpenAI credentials, or a `.env` file.
+The test suite consists of schema, module-boundary, Gmail protocol/formatting, schedule-math, and summary-formatting checks and does not require PostgreSQL, Discord, Google, OpenAI credentials, or a `.env` file.
 
 ## Important MVP limitations
 
@@ -225,15 +301,17 @@ The test suite consists of schema and module-boundary checks and does not requir
 - Delivery uses retries and is effectively at-least-once: a rare crash after Discord accepts a DM but before the database records success could result in a duplicate DM.
 - Task check-in reminders are pre-scheduled rows rather than a recurrence rule; changing a deadline or priority regenerates them, and tasks without upcoming deadlines get no new reminders until rescheduled.
 - Conversation history is retained in PostgreSQL, but semantic/long-term memory and conversation summarization are not implemented yet.
-- `/ask` and `/tasks` responses are ephemeral. Reminder notifications and the 17:30 task summary are sent as Discord DMs.
-- The LLM can request reminder and task actions, but all database operations are validated by application services and scoped to the authenticated Discord user.
+- `/ask` and `/tasks` responses are ephemeral. Reminder notifications, Gmail approval prompts, and the 17:30 task summary are sent as Discord DMs.
+- The LLM can request reminder, task, and Gmail actions, but application services validate all operations; reminder/task database operations are scoped to the authenticated Discord user, and Gmail uses the single owner's stored OAuth token.
+- Gmail requires `GMAIL_ENABLED=true`, a configured Google OAuth client, and an OAuth token created with `/connect_gmail` (or `uv run gmail-auth`). Only one Gmail token row is stored because the bot is single-owner. The bot-hosted OAuth callback uses `GMAIL_OAUTH_REDIRECT_URI` (default localhost), so the browser must be able to reach the bot process.
+- With the default scopes (`gmail.readonly` and `gmail.compose`), the bot cannot delete, archive, trash, spam, or relabel messages, create or modify Gmail filter rules, or send attachments. Listing existing filter rules and Gmail query-based filtering are supported.
+- Gmail send/reply approvals depend on Discord DMs and require the bot process to stay running while the prompt is pending.
 
 ## Next releases
 
 1. Add tool execution audit records and richer reminder recurrence.
 2. Add explicit `remember`, `recall`, and `forget` operations.
 3. Add pgvector-based semantic memory.
-4. Add MCP client/server support at the integration boundary.
-5. Add Gmail and Calendar behind approval workflows.
+4. Add Gmail attachment support and optional Gmail filter-rule management behind explicit scopes and approval.
+5. Add Google Calendar behind approval workflows.
 6. Add entity relationships and graph retrieval when there is enough memory data to justify it.
-# BOI-BOT
