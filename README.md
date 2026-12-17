@@ -2,6 +2,8 @@
 
 A private Discord-based personal assistant with natural-language conversation, persistent chat history, and PostgreSQL-backed reminders.
 
+> Quick command reference: [`Commands.md`](Commands.md)
+
 ## MVP features
 
 - `/ask`: chat with the assistant; it can create, list, and cancel reminders through OpenAI function calling.
@@ -105,6 +107,20 @@ LOG_LEVEL=INFO
 `OPENAI_MODEL` must be a model your API account can access. Change it if needed. Keep `.env` private and never commit it.
 
 `DISCORD_GUILD_ID` is optional but recommended during development because guild slash commands update more quickly. Remove it later to sync global commands.
+
+### Development with OpenRouter free models
+
+To run the assistant against OpenRouter instead of OpenAI, set these in `.env`:
+
+```dotenv
+OPENAI_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_API_KEY=sk-or-v1-your-openrouter-key
+OPENAI_MODEL=nvidia/nemotron-3.5-super-vl:free
+```
+
+Get a key at <https://openrouter.ai/settings/keys>. `OPENAI_BASE_URL` is optional and defaults to the official OpenAI endpoint, so production behavior is unchanged when it is unset. The orchestrator uses the Responses API with `store=False`, which OpenRouter supports (it is stateless).
+
+Free models on OpenRouter are limited to **20 requests per minute and 50 requests per day** (1,000/day after a one-time $10 credit purchase). One `/ask` can use 2-3 requests because of the tool-call loop. Pick a free model whose OpenRouter page lists tool calling — the list rotates, so check <https://openrouter.ai/collections/free-models>, or use `openrouter/free` to let OpenRouter route to a tool-capable free model. If a model errors on the strict tool schemas, switch models.
 
 ## 3. Start PostgreSQL locally
 

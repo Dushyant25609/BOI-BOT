@@ -31,6 +31,7 @@
 
 - `config.py` creates a module-level `settings` from `.env`; `db/session.py` creates the engine at import time. Env changes require restarting the process, not just reloading.
 - `DISCORD_ALLOWED_USER_IDS` is a comma-separated list of numeric Discord user IDs and is validated at settings load.
+- `OPENAI_BASE_URL` optionally points the OpenAI client at an OpenAI-compatible endpoint (e.g. `https://openrouter.ai/api/v1` with OpenRouter free models in development); orchestrator passes it explicitly because pydantic-settings does not populate process env from `.env`.
 - Alembic ignores `alembic.ini`'s URL: `migrations/env.py` overwrites it with `settings.database_url` and must import each module's `models` to register metadata. Single migration history in `migrations/versions/`.
 
 ## Behavioral constraints

@@ -24,12 +24,21 @@ class Assistant:
         if self._client is None:
             api_key = settings.openai_api_key.get_secret_value()
             if not api_key:
-                raise RuntimeError("Set OPENAI_API_KEY in your .env file.")
-            self._client = AsyncOpenAI(
-                api_key=api_key,
-                timeout=35.0,
-                max_retries=2,
-            )
+                raise RuntimeError(
+                    "Set OPENAI_API_KEY in your .env file "
+                    "(use your OpenRouter key when OPENAI_BASE_URL points at OpenRouter)."
+                )
+            options: dict[str, object] = {
+                "api_key": api_key,
+                "timeout": 35.0,
+                "max_retries": 2,
+            }
+            base_url = settings.openai_base_url.strip()
+            if base_url:
+                options["base_url"] = base_url
+                if "openrouter.ai" in base_url:
+                    options["default_headers"] = {"X-OpenRouter-Title": "Personal Assistant"}
+            self._client = AsyncOpenAI(**options)
         return self._client
 
     async def close(self) -> None:

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     discord_guild_id: str = ""
 
     openai_api_key: SecretStr = SecretStr("")
+    openai_base_url: str = ""
     openai_model: str = "gpt-6.3-astra"
 
     database_url: str = "postgresql+asyncpg://assistant:change-me@localhost:5432/assistant"
