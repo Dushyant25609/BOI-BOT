@@ -11,7 +11,7 @@ from personal_assistant.modules.discord_bot.bot import (
     should_handle_dm_message,
 )
 
-COMMAND_NAMES = ("ask", "reminders", "cancel_reminder")
+COMMAND_NAMES = ("ask", "reminders", "tasks", "cancel_reminder")
 
 
 def _dm_message(*, user_id: int = 123, is_bot: bool = False, channel_cls=discord.DMChannel):

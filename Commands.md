@@ -24,7 +24,7 @@ Run the two processes in separate terminals.
 
 | Command | What it does |
 | --- | --- |
-| `uv run boi-bot` | Start the Discord bot and the in-process reminder dispatcher. Run only **one** instance per database. |
+| `uv run boi-bot` | Start the Discord bot, the in-process reminder dispatcher, and the 17:30 task summary scheduler. Run only **one** instance per database. |
 | `uv run uvicorn personal_assistant.api:app --reload` | Start the FastAPI app with auto-reload. |
 | `curl http://127.0.0.1:8000/health` | Check API + database health. Returns `{"status":"ok"}` or HTTP 503 if PostgreSQL is unavailable. |
 
@@ -59,7 +59,7 @@ All Alembic commands read `DATABASE_URL` via `src/personal_assistant/config.py` 
 
 ## 5. Tests and code quality
 
-Tests are pure schema/boundary checks and need no `.env`, database, Discord, or OpenAI credentials.
+Tests are pure schema, boundary, schedule-math, and summary-formatting checks and need no `.env`, database, Discord, or OpenAI credentials.
 
 | Command | What it does |
 | --- | --- |
@@ -76,11 +76,14 @@ All commands are restricted to user IDs in `DISCORD_ALLOWED_USER_IDS`; unauthori
 
 | Command | What it does |
 | --- | --- |
-| `/ask message:<text>` | Chat with the assistant. It can create, list, and cancel reminders via tool calls, and asks for clarification when a date/time is ambiguous. Reply is ephemeral and truncated to 1900 characters. |
+| `/ask message:<text>` | Chat with the assistant. It can create, list, and cancel reminders and create, list, update, and complete tasks via tool calls, and asks for clarification when a date/time is ambiguous. For tasks it collects description, priority, owner, and deadline, generates the title from the description, and schedules priority/deadline-based check-in reminders. Reply is ephemeral and truncated to 1900 characters. |
+| `/tasks` | Show your active tasks and tasks completed today (the same two-section view as the 17:30 summary). |
 | `/reminders` | List your pending reminders (UUID, title, local time in `ASSISTANT_TIMEZONE`). |
 | `/cancel_reminder reminder_id:<uuid>` | Cancel one of your pending reminders by the UUID shown by `/reminders`. |
 
-Reminder notifications are sent as Discord DMs. Enable **Allow direct messages from server members** (or open a DM with the bot once) so delivery succeeds.
+Reminder notifications and task summaries are sent as Discord DMs. Enable **Allow direct messages from server members** (or open a DM with the bot once) so delivery succeeds.
+
+**Tasks:** creating a task schedules check-in reminders based on priority and deadline (urgent every 2 h / max 12, high every 4 h / max 8, medium every 8 h / max 6, low every 24 h / max 4; last reminder 30 minutes before the deadline; quiet-hour check-ins move to 08:00 local). Replying to a check-in lets the assistant update or complete the task. At **17:30** in `ASSISTANT_TIMEZONE` the bot DMs a two-section summary (active tasks with status + tasks completed today with brief); it is skipped on days with no tasks. `/tasks` shows the same summary on demand.
 
 **DM-only use (no server needed):** the commands also support Discord user installs. Enable **User Install** with the `applications.commands` scope on the app's Installation page, then open:
 
@@ -112,3 +115,5 @@ OPENAI_MODEL=nvidia/nemotron-3.5-super-vl:free
 | Slash commands do not appear | Set `DISCORD_GUILD_ID` for faster guild sync, or re-invite the bot with the `applications.commands` scope. |
 | Reminder DMs fail | Allow server DMs from members; failures retry with backoff up to 5 attempts. |
 | A reminder is stuck after a crash | The dispatcher recovers stale `sending` claims after 5 minutes. |
+| No 17:30 task summary | Check `ASSISTANT_TIMEZONE`, allow DMs, and ensure the bot process is running; the bot catches up if started after 17:30 and retries failed sends within 30 minutes. |
+| Task check-in reminders missing after changing deadline/priority | Pending check-ins are regenerated on update; old reminders are cancelled and new ones scheduled from the new deadline/priority. |

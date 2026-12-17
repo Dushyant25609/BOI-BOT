@@ -4,7 +4,14 @@ import ast
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "personal_assistant" / "modules"
-DOMAIN_MODULES = {"assistant", "conversations", "reminders", "discord_bot"}
+DOMAIN_MODULES = {"assistant", "conversations", "reminders", "tasks", "discord_bot"}
+ALLOWED_DEPENDENCIES = {
+    "conversations": set(),
+    "reminders": set(),
+    "tasks": {"reminders"},
+    "assistant": {"conversations", "reminders", "tasks"},
+    "discord_bot": {"assistant", "reminders", "tasks"},
+}
 PUBLIC_SUBMODULES = {"", "service", "schemas"}
 
 
@@ -32,12 +39,8 @@ def test_module_dependency_boundaries() -> None:
                 if target not in DOMAIN_MODULES or target == module:
                     continue
 
-                if module in {"conversations", "reminders"}:
+                if target not in ALLOWED_DEPENDENCIES[module]:
                     violations.append(f"{path.relative_to(SRC)} ({module}) imports {imported}")
-                elif module == "assistant" and target == "discord_bot":
-                    violations.append(
-                        f"{path.relative_to(SRC)} ({module}) imports adapter {imported}"
-                    )
 
                 submodule = parts[3] if len(parts) > 3 else ""
                 if submodule not in PUBLIC_SUBMODULES:

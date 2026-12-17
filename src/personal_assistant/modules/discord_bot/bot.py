@@ -14,8 +14,9 @@ from personal_assistant.config import settings
 from personal_assistant.db.session import SessionFactory
 from personal_assistant.modules.assistant import assistant
 from personal_assistant.modules.reminders import reminder_service, run_reminder_dispatcher
+from personal_assistant.modules.tasks import run_daily_task_summary, task_service
 
-from .notifications import send_reminder_dm
+from .notifications import send_reminder_dm, send_task_summary_dm
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -34,6 +35,7 @@ class PersonalAssistantBot(commands.Bot):
         intents.dm_typing = True
         super().__init__(command_prefix="!", intents=intents)
         self._reminder_task: asyncio.Task | None = None
+        self._task_summary_task: asyncio.Task | None = None
 
     async def setup_hook(self) -> None:
         # Global commands are required for user-install commands to work in DMs.
@@ -62,12 +64,24 @@ class PersonalAssistantBot(commands.Bot):
             ),
             name="reminder-dispatcher",
         )
+        self._task_summary_task = asyncio.create_task(
+            run_daily_task_summary(
+                partial(send_task_summary_dm, self),
+                discord_user_ids=[str(uid) for uid in sorted(settings.allowed_discord_user_ids)],
+                timezone_name=settings.assistant_timezone,
+                wait_until_ready=self.wait_until_ready,
+                is_closed=self.is_closed,
+            ),
+            name="task-summary-scheduler",
+        )
 
     async def close(self) -> None:
-        if self._reminder_task:
-            self._reminder_task.cancel()
+        for task in (self._reminder_task, self._task_summary_task):
+            if task is None:
+                continue
+            task.cancel()
             try:
-                await self._reminder_task
+                await task
             except asyncio.CancelledError:
                 pass
         await assistant.close()
@@ -157,6 +171,36 @@ async def reminders(interaction: discord.Interaction) -> None:
         local_time = item.scheduled_at.astimezone(timezone)
         lines.append(f"• `{item.id}` — {item.title} — {local_time.strftime('%d %b %Y, %I:%M %p')}")
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+
+@bot.tree.command(name="tasks", description="Show your active tasks and tasks completed today.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def tasks(interaction: discord.Interaction) -> None:
+    if not is_authorized(interaction.user.id):
+        await interaction.response.send_message(
+            "You are not authorized to use this assistant.", ephemeral=True
+        )
+        return
+
+    timezone = ZoneInfo(settings.assistant_timezone)
+    async with SessionFactory() as session:
+        summary = await task_service.build_daily_summary(
+            session,
+            discord_user_id=str(interaction.user.id),
+            timezone=timezone,
+        )
+
+    if summary is None:
+        await interaction.response.send_message(
+            "You have no active tasks and nothing completed today.", ephemeral=True
+        )
+        return
+
+    chunks = _chunk_message(summary)
+    await interaction.response.send_message(chunks[0], ephemeral=True)
+    for chunk in chunks[1:]:
+        await interaction.followup.send(chunk, ephemeral=True)
 
 
 @bot.tree.command(name="cancel_reminder", description="Cancel one of your pending reminders.")

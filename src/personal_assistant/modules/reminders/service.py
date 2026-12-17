@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import Reminder
@@ -15,6 +15,7 @@ from .models import Reminder
 class ReminderView:
     id: uuid.UUID
     discord_user_id: str
+    task_id: uuid.UUID | None
     title: str
     scheduled_at: datetime
     timezone: str
@@ -32,6 +33,7 @@ class ReminderService:
         title: str,
         scheduled_at: datetime,
         timezone: str,
+        task_id: uuid.UUID | None = None,
     ) -> ReminderView:
         title = title.strip()
         if not title:
@@ -47,6 +49,7 @@ class ReminderService:
 
         reminder = Reminder(
             discord_user_id=discord_user_id,
+            task_id=task_id,
             title=title,
             scheduled_at=scheduled_at,
             timezone=timezone,
@@ -95,6 +98,25 @@ class ReminderService:
         reminder.status = "cancelled"
         await session.commit()
         return True
+
+    async def cancel_pending_for_task(
+        self,
+        session: AsyncSession,
+        *,
+        discord_user_id: str,
+        task_id: uuid.UUID,
+    ) -> int:
+        result = await session.execute(
+            update(Reminder)
+            .where(
+                Reminder.discord_user_id == discord_user_id,
+                Reminder.task_id == task_id,
+                Reminder.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        await session.commit()
+        return result.rowcount or 0
 
     async def claim_due(
         self,
@@ -181,6 +203,7 @@ class ReminderService:
         return ReminderView(
             id=reminder.id,
             discord_user_id=reminder.discord_user_id,
+            task_id=reminder.task_id,
             title=reminder.title,
             scheduled_at=reminder.scheduled_at,
             timezone=reminder.timezone,

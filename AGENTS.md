@@ -6,6 +6,8 @@
 - Domain modules live under `src/personal_assistant/modules/`:
   - `conversations`: `conversation_messages` model + service
   - `reminders`: reminder model, schemas, service, dispatcher (notifier callback injected)
+  - `tasks`: task models, strict schemas, service, priority/deadline check-in scheduler,
+    daily summary formatter, and 17:30 summary scheduler (notifier callback injected)
   - `assistant`: OpenAI orchestrator, prompt, strict tool definitions/dispatch
   - `discord_bot`: Discord adapter, slash commands, allowlist, DM sender
 - Shared infrastructure only in `db/` (`Base`, engine, `SessionFactory`); domain models live in their owning module.
@@ -14,7 +16,7 @@
 
 ## Module rules
 
-- Module dependency direction: `discord_bot` -> `assistant` / `reminders`; `assistant` -> `conversations` / `reminders`; `conversations` and `reminders` import no other domain module.
+- Module dependency direction: `discord_bot` -> `assistant` / `tasks` / `reminders`; `assistant` -> `conversations` / `tasks` / `reminders`; `tasks` -> `reminders`; `conversations` and `reminders` import no other domain module.
 - Cross-module imports must use public exports from the module package (or its `service`/`schemas` submodule), never another module's `models` or internals.
 - `reminders` must stay independent of Discord/OpenAI; `discord_bot/notifications.py` implements the notifier passed to the dispatcher.
 - `tests/test_module_boundaries.py` enforces these import rules.
@@ -37,7 +39,10 @@
 ## Behavioral constraints
 
 - Access is single-owner and allowlisted; check `is_authorized` on slash commands and always derive `discord_user_id` from the Discord interaction, never from LLM tool arguments. Service queries are scoped by `discord_user_id`.
-- Reminder `scheduled_at` must be timezone-aware with an explicit UTC offset; services store it in UTC and use `ASSISTANT_TIMEZONE` for interpretation/display.
-- OpenAI tool schemas in `modules/assistant/tools.py` must stay `strict: True` with `additionalProperties: False`, and Pydantic arg models in `modules/reminders/schemas.py` use `extra="forbid"`; tests assert these invariants.
-- The reminder dispatcher runs inside the bot process, so run only one bot instance (delivery is at-least-once with retry/backoff and stale-claim recovery).
+- Reminder `scheduled_at` and task `deadline` must be timezone-aware with an explicit UTC offset; services store them in UTC and use `ASSISTANT_TIMEZONE` for interpretation/display.
+- Reminder rows may carry a nullable `task_id`; task check-ins are created/cancelled through the reminders module's public service API (reminders must not import tasks).
+- Task check-in reminder count is derived from priority and remaining time (`modules/tasks/scheduling.py`); task completion/cancellation cancels pending check-ins, and deadline/priority changes regenerate them.
+- The daily task summary runs at 17:30 `ASSISTANT_TIMEZONE` from the bot process, skips days with no active/completed-today tasks, and records `task_summary_runs` to avoid duplicate sends.
+- OpenAI tool schemas in `modules/assistant/tools.py` must stay `strict: True` with `additionalProperties: False`, and Pydantic arg models in `modules/reminders/schemas.py` and `modules/tasks/schemas.py` use `extra="forbid"`; tests assert these invariants.
+- The reminder dispatcher and task summary scheduler run inside the bot process, so run only one bot instance (delivery is at-least-once with retry/backoff and stale-claim recovery).
 - Product scope/limitations (no semantic memory, email, calendar, MCP) are documented in `README.md`; keep changes within the current MVP unless asked.

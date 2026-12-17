@@ -1,17 +1,21 @@
 # Personal AI Assistant — MVP 0.1
 
-A private Discord-based personal assistant with natural-language conversation, persistent chat history, and PostgreSQL-backed reminders.
+A private Discord-based personal assistant with natural-language conversation, persistent chat history, PostgreSQL-backed reminders, and priority-aware task tracking.
 
 > Quick command reference: [`Commands.md`](Commands.md)
 
 ## MVP features
 
-- `/ask`: chat with the assistant; it can create, list, and cancel reminders through OpenAI function calling.
+- `/ask`: chat with the assistant; it can create, list, and cancel reminders and create, list, update, and complete tasks through OpenAI function calling.
+- Plain-text chat in DMs with the app (servers and group DMs remain slash-command only).
+- `/tasks`: show active tasks and tasks completed today.
+- Priority- and deadline-driven task check-in reminders that collect progress updates; the assistant generates a concise task title from the description.
+- Automatic daily task summary DM at 17:30 (`ASSISTANT_TIMEZONE`) with active tasks and tasks completed today; skipped on days with no tasks.
 - `/reminders`: list pending reminders.
 - `/cancel_reminder`: cancel a reminder by UUID.
 - Reminder delivery through Discord DMs.
 - Conversation history stored in PostgreSQL.
-- Reminder rows survive restarts; a background dispatcher retries transient delivery failures.
+- Reminder rows and tasks survive restarts; a background dispatcher retries transient delivery failures.
 - `/health` endpoint for database/API health checks.
 
 This release does **not** implement permanent semantic memory, email, calendar, MCP, or multi-user onboarding. The code is organized so those can be added later.
@@ -35,17 +39,21 @@ Native tool dispatcher (`modules/assistant/tools.py`)
         |
         +--> Reminder service (`modules/reminders/`) --> PostgreSQL
         |
+        +--> Task service (`modules/tasks/`) --> Reminder service + PostgreSQL
+        |
         +--> Conversation service (`modules/conversations/`) --> PostgreSQL
 
 Reminder dispatcher (`modules/reminders/dispatcher.py`) --> Discord DM via adapter notifier
+Task summary scheduler (`modules/tasks/scheduler.py`) --> Discord DM via adapter notifier at 17:30
 FastAPI `/health` --> PostgreSQL
 ```
 
 Module boundaries:
 
 - `modules/conversations`: owns conversation history models and service.
-- `modules/reminders`: owns reminder models, schemas, service, and dispatcher logic. The dispatcher receives a notifier callback instead of importing Discord.
-- `modules/assistant`: owns the OpenAI orchestration loop, prompt, and tool definitions/dispatch. It calls conversations/reminders through their public exports.
+- `modules/reminders`: owns reminder models, schemas, service, and dispatcher logic. The dispatcher receives a notifier callback instead of importing Discord. Task-linked reminders are identified by a nullable `task_id`.
+- `modules/tasks`: owns task models, strict schemas, check-in schedule computation, service, daily summary formatting, and the 17:30 summary scheduler. It calls reminders only through the reminders module's public exports and receives a notifier callback instead of importing Discord.
+- `modules/assistant`: owns the OpenAI orchestration loop, prompt, and tool definitions/dispatch. It calls conversations/reminders/tasks through their public exports.
 - `modules/discord_bot`: Discord adapter, slash commands, allowlist, and DM notification implementation.
 - `db/`: shared engine/session and declarative base only.
 
@@ -57,6 +65,7 @@ src/personal_assistant/
     assistant/        # orchestrator.py, prompt.py, tools.py
     conversations/    # models.py, service.py
     reminders/        # models.py, schemas.py, service.py, dispatcher.py
+    tasks/            # models.py, schemas.py, service.py, scheduling.py, summary.py, scheduler.py
     discord_bot/      # bot.py, notifications.py
 migrations/versions/
 tests/
@@ -160,12 +169,22 @@ Open `http://127.0.0.1:8000/health`. It should return `{"status":"ok"}` when Pos
 - `/ask message: What reminders do I have?`
 - `/reminders`
 - `/cancel_reminder reminder_id: <UUID shown by /reminders>`
+- `/ask message: I need to finish the quarterly report by Friday 5 PM. It's high priority and I own it.`
+- `/tasks`
 
-The assistant interprets reminder times in `ASSISTANT_TIMEZONE`. It should ask for clarification when a date or time is ambiguous. Reminder notifications are sent to the user's Discord DM, so enable DMs from the bot/server.
+The assistant interprets reminder and task times in `ASSISTANT_TIMEZONE`. It asks for clarification when a date or time is ambiguous, collects task description/priority/owner/deadline, and generates the task title from the description.
+
+### Tasks and reminders
+
+- Creating a task schedules check-in reminders scaled by priority and remaining time: `urgent` every 2 h (max 12), `high` every 4 h (max 8), `medium` every 8 h (max 6), `low` every 24 h (max 4), with the final reminder 30 minutes before the deadline and routine quiet-hour (22:00–08:00 local) check-ins moved to 08:00.
+- Task reminders ask for a progress update; replying in DM lets the assistant call `update_task` or `complete_task` (with a brief). Rescheduling or changing priority regenerates pending check-ins; completing or cancelling cancels them.
+- Every day at **17:30** in `ASSISTANT_TIMEZONE` the bot sends a DM with two sections: all active tasks with their status, and tasks completed today with their brief. Days with no active tasks and nothing completed are skipped. Run records are stored in `task_summary_runs` so a restart does not double-send.
+
+The assistant interprets reminder times in `ASSISTANT_TIMEZONE`. It should ask for clarification when a date or time is ambiguous. Reminder notifications and task summaries are sent to the user's Discord DM, so enable DMs from the bot/server.
 
 ### Using the bot in DMs (no server required)
 
-The bot supports Discord **user installs**, so you can add it to your account and use `/ask`, `/reminders`, and `/cancel_reminder` in a DM with the bot without inviting it to any server.
+The bot supports Discord **user installs**, so you can add it to your account and use `/ask`, `/tasks`, `/reminders`, and `/cancel_reminder` in a DM with the bot without inviting it to any server.
 
 1. In the Developer Portal, open your app → **Installation** and enable **User Install** (keep **Guild Install** too if you want server use). Under **Default Install Settings → User Install**, add the `applications.commands` scope and save.
 2. Install the app to your account:
@@ -202,11 +221,12 @@ The test suite consists of schema and module-boundary checks and does not requir
 ## Important MVP limitations
 
 - This is a single-owner bot protected by a Discord user-ID allowlist, not a public multi-tenant service.
-- The reminder dispatcher runs in the bot process. Run only one bot instance until you move the worker into a separately managed process.
+- The reminder dispatcher and task summary scheduler run in the bot process. Run only one bot instance until you move the workers into separately managed processes.
 - Delivery uses retries and is effectively at-least-once: a rare crash after Discord accepts a DM but before the database records success could result in a duplicate DM.
+- Task check-in reminders are pre-scheduled rows rather than a recurrence rule; changing a deadline or priority regenerates them, and tasks without upcoming deadlines get no new reminders until rescheduled.
 - Conversation history is retained in PostgreSQL, but semantic/long-term memory and conversation summarization are not implemented yet.
-- `/ask` responses are ephemeral. Reminder notifications are sent as Discord DMs.
-- The LLM can request reminder actions, but all database operations are validated by application services and scoped to the authenticated Discord user.
+- `/ask` and `/tasks` responses are ephemeral. Reminder notifications and the 17:30 task summary are sent as Discord DMs.
+- The LLM can request reminder and task actions, but all database operations are validated by application services and scoped to the authenticated Discord user.
 
 ## Next releases
 
