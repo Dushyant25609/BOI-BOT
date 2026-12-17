@@ -82,6 +82,14 @@ All commands are restricted to user IDs in `DISCORD_ALLOWED_USER_IDS`; unauthori
 
 Reminder notifications are sent as Discord DMs. Enable **Allow direct messages from server members** (or open a DM with the bot once) so delivery succeeds.
 
+**DM-only use (no server needed):** the commands also support Discord user installs. Enable **User Install** with the `applications.commands` scope on the app's Installation page, then open:
+
+```
+https://discord.com/oauth2/authorize?client_id=1582755812894310402&integration_type=1&scope=applications.commands
+```
+
+Choose **Add to My Apps**, then DM the bot and use the commands there. In a DM you can also type plain messages to chat without a slash command; in servers and group DMs only slash commands are answered (plain messages there are ignored). Global command sync is required for DM/user-install use; guild sync is optional and skipped with a warning if the bot isn't in `DISCORD_GUILD_ID`.
+
 ## 7. Development with OpenRouter free models
 
 Uncomment/replace these in `.env`, then restart the bot:

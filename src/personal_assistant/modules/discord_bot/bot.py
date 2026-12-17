@@ -28,18 +28,28 @@ class PersonalAssistantBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.none()
         intents.guilds = True
+        intents.dm_messages = True
         super().__init__(command_prefix="!", intents=intents)
         self._reminder_task: asyncio.Task | None = None
 
     async def setup_hook(self) -> None:
+        # Global commands are required for user-install commands to work in DMs.
+        await self.tree.sync()
+        logger.info("Synced global slash commands")
         if settings.discord_guild_id:
             guild = discord.Object(id=int(settings.discord_guild_id))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-            logger.info("Synced slash commands to development guild %s", settings.discord_guild_id)
-        else:
-            await self.tree.sync()
-            logger.info("Synced global slash commands")
+            try:
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+                logger.info(
+                    "Synced slash commands to development guild %s", settings.discord_guild_id
+                )
+            except (discord.Forbidden, discord.NotFound):
+                logger.warning(
+                    "Bot is not a member of guild %s; skipping guild command sync. "
+                    "Global commands (including user-install DMs) still work.",
+                    settings.discord_guild_id,
+                )
 
         self._reminder_task = asyncio.create_task(
             run_reminder_dispatcher(
@@ -68,8 +78,31 @@ def is_authorized(user_id: int) -> bool:
     return user_id in settings.allowed_discord_user_ids
 
 
+def should_handle_dm_message(message: discord.Message) -> bool:
+    return (
+        not message.author.bot
+        and isinstance(message.channel, discord.DMChannel)
+        and is_authorized(message.author.id)
+    )
+
+
+def _chunk_message(text: str, limit: int = 1900) -> list[str]:
+    chunks: list[str] = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 @bot.tree.command(name="ask", description="Talk to your personal AI assistant.")
 @app_commands.describe(message="Ask a question or give the assistant an instruction.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def ask(interaction: discord.Interaction, message: str) -> None:
     if not is_authorized(interaction.user.id):
         await interaction.response.send_message(
@@ -96,6 +129,8 @@ async def ask(interaction: discord.Interaction, message: str) -> None:
 
 
 @bot.tree.command(name="reminders", description="List your pending reminders.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def reminders(interaction: discord.Interaction) -> None:
     if not is_authorized(interaction.user.id):
         await interaction.response.send_message(
@@ -122,6 +157,8 @@ async def reminders(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="cancel_reminder", description="Cancel one of your pending reminders.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(reminder_id="The reminder UUID shown by /reminders.")
 async def cancel_reminder(interaction: discord.Interaction, reminder_id: str) -> None:
     if not is_authorized(interaction.user.id):
@@ -147,6 +184,33 @@ async def cancel_reminder(interaction: discord.Interaction, reminder_id: str) ->
 
     message = "Reminder cancelled." if cancelled else "No matching pending reminder was found."
     await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if not should_handle_dm_message(message):
+        return
+
+    content = message.content.strip()
+    if not content:
+        return
+
+    channel = message.channel
+    assert isinstance(channel, discord.DMChannel)
+    conversation_id = f"discord:{channel.id}:{message.author.id}"
+
+    try:
+        async with channel.typing():
+            answer = await assistant.answer(
+                discord_user_id=str(message.author.id),
+                conversation_id=conversation_id,
+                user_message=content,
+            )
+        for chunk in _chunk_message(answer):
+            await channel.send(chunk)
+    except Exception:
+        logger.exception("Assistant request failed for Discord user %s", message.author.id)
+        await channel.send("I hit an error while processing that request. Please try again.")
 
 
 @bot.event
