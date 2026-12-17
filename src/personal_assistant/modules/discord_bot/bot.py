@@ -29,6 +29,9 @@ class PersonalAssistantBot(commands.Bot):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.dm_messages = True
+        intents.dm_polls = True
+        intents.dm_reactions = True
+        intents.dm_typing = True
         super().__init__(command_prefix="!", intents=intents)
         self._reminder_task: asyncio.Task | None = None
 
