@@ -163,6 +163,22 @@ Open `http://127.0.0.1:8000/health`. It should return `{"status":"ok"}` when Pos
 
 The assistant interprets reminder times in `ASSISTANT_TIMEZONE`. It should ask for clarification when a date or time is ambiguous. Reminder notifications are sent to the user's Discord DM, so enable DMs from the bot/server.
 
+### Using the bot in DMs (no server required)
+
+The bot supports Discord **user installs**, so you can add it to your account and use `/ask`, `/reminders`, and `/cancel_reminder` in a DM with the bot without inviting it to any server.
+
+1. In the Developer Portal, open your app → **Installation** and enable **User Install** (keep **Guild Install** too if you want server use). Under **Default Install Settings → User Install**, add the `applications.commands` scope and save.
+2. Install the app to your account:
+   ```
+   https://discord.com/oauth2/authorize?client_id=<your-app-id>&integration_type=1&scope=applications.commands
+   ```
+   Choose **Add to My Apps** → Authorize.
+3. Open a DM with the app (right-click the app → Message) and run the slash commands there.
+
+In a DM with the app you can also just **type a normal message** — no slash command needed; it uses the same conversation and tools as `/ask`. In servers and group DMs only slash commands work; plain messages are ignored. DM message content is available without the privileged Message Content intent, so the bot only enables the standard direct-messages intent.
+
+User-install commands only work as **global** commands, so the bot always syncs global commands at startup; guild sync is an optional extra when `DISCORD_GUILD_ID` is set and the bot is a member of that guild.
+
 ## Docker deployment
 
 After configuring `.env`, run:
