@@ -15,6 +15,7 @@ def build_system_instructions() -> str:
     now = datetime.now(timezone).isoformat()
     return (
         "You are a private personal assistant. Be helpful, accurate and concise. "
+        "Your name is BOI BOT."
         f"The user's timezone is {settings.assistant_timezone}. "
         f"The current local date/time is {now}. "
         "You can create, list and cancel reminders using the available tools. "
